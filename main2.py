@@ -26,6 +26,7 @@ NETWORKS = {
 STARTING_BALANCE = 1000.0
 TRADE_AMOUNT = 50.0
 trade_amount = TRADE_AMOUNT
+portfolio_basis = STARTING_BALANCE
 TAKE_PROFIT = 80.0
 STOP_LOSS = -25.0
 MAX_POSITIONS = 5
@@ -59,6 +60,7 @@ def save_state():
     data = json.dumps({"balance": balance, "positions": positions,
                        "history": history, "sold": list(sold),
                        "trade_amount": trade_amount,
+                       "portfolio_basis": portfolio_basis,
                        "bot_running": bot_running})
     con = db()
     with con:
@@ -67,7 +69,7 @@ def save_state():
 
 
 def load_state():
-    global balance, positions, history, bot_running, trade_amount
+    global balance, positions, history, bot_running, trade_amount, portfolio_basis
     con = db()
     row = con.execute("SELECT data FROM s WHERE id=1").fetchone()
     con.close()
@@ -77,6 +79,7 @@ def load_state():
         history, bot_running = d["history"], d["bot_running"]
         sold.update(d["sold"])
         trade_amount = d.get("trade_amount", TRADE_AMOUNT)
+        portfolio_basis = d.get("portfolio_basis", STARTING_BALANCE)
 
 
 def require_admin(x_admin_key: str = Header("")):
@@ -546,7 +549,8 @@ async def status():
         "balance": round(balance, 2),
         "starting_balance": STARTING_BALANCE,
         "total_value": total,
-        "total_pnl": round(total - STARTING_BALANCE, 2),
+        "total_pnl": round(total - portfolio_basis, 2),
+        "available_balance": round(balance, 2),
         "open_positions": len(positions),
         "max_positions": MAX_POSITIONS,
         "take_profit": TAKE_PROFIT,
@@ -603,6 +607,26 @@ async def toggle_bot():
     save_state()
 
     return {"bot_running": bot_running}
+
+
+@app.post("/api/portfolio", dependencies=[Depends(require_admin)])
+async def set_portfolio(value: float):
+    global balance, portfolio_basis
+    if not 1 <= value <= 1000:
+        raise HTTPException(400, "Portfolio must be between 1 and 1000")
+    async with scan_lock:
+        holdings_value = sum(
+            p["quantity"] * p["current_price"] * 0.995
+            for p in positions.values()
+        )
+        balance = round(value - holdings_value, 2)
+        portfolio_basis = round(value, 2)
+        save_state()
+    return {
+        "portfolio": round(get_total_value(), 2),
+        "balance": round(balance, 2),
+        "holdings_value": round(holdings_value, 2),
+    }
 
 
 @app.post("/api/amount", dependencies=[Depends(require_admin)])
@@ -744,6 +768,10 @@ Target +80% · Stop loss -25%.
 <strong id="total">$1000</strong>
 </div>
 <div class="stat">
+<small>Available balance</small>
+<strong id="cash">$1000</strong>
+</div>
+<div class="stat">
 <small>Total profit / loss</small>
 <strong id="pnl">$0</strong>
 </div>
@@ -752,6 +780,10 @@ Target +80% · Stop loss -25%.
 <strong id="open">0 / 5</strong>
 </div>
 </div>
+<p>Set total portfolio ($1 to $1000)<br>
+<input id="portfolioInput" type="number" min="1" max="1000" step="0.01" value="1000"
+ inputmode="decimal" style="padding:10px;width:130px;font-size:16px">
+<button onclick="savePortfolio()">Save portfolio</button></p>
 </div>
 
 <div class="card">
@@ -897,6 +929,18 @@ function money(x){
  return "$"+n.toLocaleString("en-US",o);
 }
 
+async function savePortfolio(){
+ const v=Number(document.getElementById("portfolioInput").value);
+ if(!(v>=1&&v<=1000)){alert("Enter a value from 1 to 1000");return;}
+ try{
+  const r=await api("/api/portfolio?value="+v,"POST");
+  document.getElementById("total").textContent=money(r.portfolio);
+  document.getElementById("cash").textContent=money(r.balance);
+  alert(r.balance<0?"Saved. Open positions are preserved, but their current value exceeds the selected portfolio, so available balance is negative.":"Portfolio saved.");
+  await refresh();
+ }catch(e){alert("Could not save portfolio: "+e);}
+}
+
 async function saveAmount(){
  const v=Number(document.getElementById("amount").value);
  if(!(v>=1&&v<=1000)){alert("Enter a value from 1 to 1000");return;}
@@ -926,6 +970,7 @@ async function refresh(){
 
   document.getElementById("size").textContent=money(s.trade_amount);
   document.getElementById("total").textContent=money(s.total_value);
+  document.getElementById("cash").textContent=money(s.available_balance);
 
   const pnl=document.getElementById("pnl");
   pnl.textContent=money(s.total_pnl);
