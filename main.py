@@ -25,6 +25,7 @@ NETWORKS = {
 # Paper trading settings
 STARTING_BALANCE = 1000.0
 TRADE_AMOUNT = 50.0
+trade_amount = TRADE_AMOUNT
 TAKE_PROFIT = 80.0
 STOP_LOSS = -25.0
 MAX_POSITIONS = 5
@@ -57,6 +58,7 @@ def db():
 def save_state():
     data = json.dumps({"balance": balance, "positions": positions,
                        "history": history, "sold": list(sold),
+                       "trade_amount": trade_amount,
                        "bot_running": bot_running})
     con = db()
     with con:
@@ -65,7 +67,7 @@ def save_state():
 
 
 def load_state():
-    global balance, positions, history, bot_running
+    global balance, positions, history, bot_running, trade_amount
     con = db()
     row = con.execute("SELECT data FROM s WHERE id=1").fetchone()
     con.close()
@@ -74,6 +76,7 @@ def load_state():
         balance, positions = d["balance"], d["positions"]
         history, bot_running = d["history"], d["bot_running"]
         sold.update(d["sold"])
+        trade_amount = d.get("trade_amount", TRADE_AMOUNT)
 
 
 def require_admin(x_admin_key: str = Header("")):
@@ -298,19 +301,23 @@ def paper_buy(coin):
     if price <= 0:
         return False
 
+    if any(k.startswith(coin["network"] + ":") and p["symbol"] == coin["symbol"]
+           for k, p in positions.items()):
+        return False
+
     # Validate trade amount and balance
-    if TRADE_AMOUNT <= 0 or balance < TRADE_AMOUNT:
+    if trade_amount <= 0 or balance < trade_amount:
         return False
 
     # Simulated 0.5% entry fee
-    fee = TRADE_AMOUNT * 0.005
-    invested = TRADE_AMOUNT - fee
+    fee = trade_amount * 0.005
+    invested = trade_amount - fee
     quantity = invested / price
 
     if quantity <= 0:
         return False
 
-    balance -= TRADE_AMOUNT
+    balance -= trade_amount
 
     positions[key] = {
         "key": key,
@@ -323,7 +330,7 @@ def paper_buy(coin):
         "entry_price": price,
         "current_price": price,
         "quantity": quantity,
-        "invested": TRADE_AMOUNT,
+        "invested": trade_amount,
         "opened_at": datetime.now(timezone.utc).isoformat(),
         "pnl_percent": 0.0,
         "pnl_usd": -fee,
@@ -333,7 +340,7 @@ def paper_buy(coin):
         "PAPER BUY",
         coin,
         price,
-        TRADE_AMOUNT,
+        trade_amount,
     )
 
     return True
@@ -534,6 +541,7 @@ async def status():
 
     return {
         "mode": "PAPER TRADING ONLY",
+        "trade_amount": trade_amount,
         "bot_running": bot_running,
         "balance": round(balance, 2),
         "starting_balance": STARTING_BALANCE,
@@ -595,6 +603,39 @@ async def toggle_bot():
     save_state()
 
     return {"bot_running": bot_running}
+
+
+@app.post("/api/amount", dependencies=[Depends(require_admin)])
+async def set_amount(value: float):
+    global trade_amount
+    if not 1 <= value <= 1000:
+        raise HTTPException(400, "Amount must be between 1 and 1000")
+    async with scan_lock:
+        trade_amount = round(value, 2)
+        save_state()
+    return {"trade_amount": trade_amount, "enough_cash": balance >= trade_amount,
+            "cash": round(balance, 2)}
+
+
+@app.post("/api/close", dependencies=[Depends(require_admin)])
+async def close_position(key: str):
+    async with scan_lock:
+        position = positions.get(key)
+        if not position:
+            raise HTTPException(404, "Position not found")
+        fresh = True
+        try:
+            price = await get_pool_price(*key.split(":", 1))
+            if price > 0:
+                position["current_price"] = price
+            else:
+                fresh = False
+        except Exception as exc:
+            log.warning("close %s: %s", key, exc)
+            fresh = False
+        paper_sell(key, "MANUAL CLOSE")
+        save_state()
+    return {"closed": True, "fresh_price": fresh}
 
 
 @app.post("/api/reset", dependencies=[Depends(require_admin)])
@@ -699,10 +740,6 @@ Target +80% · Stop loss -25%.
 <h2>VIRTUAL WALLET</h2>
 <div class="grid">
 <div class="stat">
-<small>Available balance</small>
-<strong id="balance">$1000</strong>
-</div>
-<div class="stat">
 <small>Total portfolio</small>
 <strong id="total">$1000</strong>
 </div>
@@ -720,6 +757,10 @@ Target +80% · Stop loss -25%.
 <div class="card">
 <h2>AUTOMATIC TRADING</h2>
 <p class="muted" id="botstatus">Loading...</p>
+<p>Trade size ($1 to $1000)<br>
+<input id="amount" type="number" min="1" max="1000" value="50"
+ inputmode="decimal" style="padding:10px;width:110px;font-size:16px">
+<button onclick="saveAmount()">Save size</button></p>
 <button onclick="toggleBot()" id="botbutton">
 PAUSE BOT
 </button>
@@ -727,7 +768,7 @@ PAUSE BOT
 SCAN NOW
 </button>
 <p class="muted" style="font-size:12px">
-Buy size: $50 · Take profit: +80% · Stop loss: -25%
+Buy size: <span id="size">$50</span> · Take profit: +80% · Stop loss: -25%
 </p>
 <p class="muted" id="lastscan"></p>
 <p class="error" id="error"></p>
@@ -767,10 +808,11 @@ Automatic buying requires liquidity >= $10,000,
 <th>ENTRY</th>
 <th>PRICE</th>
 <th>P/L</th>
+<th></th>
 </tr>
 </thead>
 <tbody id="positions">
-<tr><td colspan="4">No positions yet</td></tr>
+<tr><td colspan="5">No positions yet</td></tr>
 </tbody>
 </table>
 </div>
@@ -850,9 +892,25 @@ async function phantom(){
 }
 
 function money(x){
- return "$"+Number(x||0).toLocaleString(
- "en-US",{maximumFractionDigits:4}
- );
+ const n=Number(x||0);
+ const o=Math.abs(n)<1?{maximumSignificantDigits:4}:{maximumFractionDigits:2};
+ return "$"+n.toLocaleString("en-US",o);
+}
+
+async function saveAmount(){
+ const v=Number(document.getElementById("amount").value);
+ if(!(v>=1&&v<=1000)){alert("Enter a value from 1 to 1000");return;}
+ const r=await api("/api/amount?value="+v,"POST");
+ document.getElementById("size").textContent=money(r.trade_amount);
+ alert(r.enough_cash?"Saved":"Saved, but only "+money(r.cash)+" cash is left, so no new buys");
+}
+
+async function closePos(btn){
+ if(!confirm("Close this position?"))return;
+ btn.disabled=true;
+ const r=await api("/api/close?key="+encodeURIComponent(btn.dataset.key),"POST");
+ if(r.fresh_price===false)alert("Closed at the last known price");
+ location.reload();
 }
 
 function safe(x){
@@ -866,7 +924,7 @@ async function refresh(){
  try{
   const s=await api("/api/status");
 
-  document.getElementById("balance").textContent=money(s.balance);
+  document.getElementById("size").textContent=money(s.trade_amount);
   document.getElementById("total").textContent=money(s.total_value);
 
   const pnl=document.getElementById("pnl");
@@ -911,8 +969,9 @@ async function refresh(){
      <td class="${x.pnl_percent>=0?"green":"red"}">
       ${x.pnl_percent}%
      </td>
+     <td><button data-key="${safe(x.key)}" onclick="closePos(this)">Close</button></td>
     </tr>
-   `).join(""):'<tr><td colspan="4">No open positions</td></tr>';
+   `).join(""):'<tr><td colspan="5">No open positions</td></tr>';
 
   const h=await api("/api/history");
   document.getElementById("history").innerHTML=
